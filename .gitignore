@@ -3,3 +3,5 @@
 bin/
 *.pyc
 *pycache*
+install/
+log/

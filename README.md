@@ -178,6 +178,89 @@ bash setup_autostart.sh
 Follow the prompts in the script to complete your configuration.
 
 
+# 5. 🤖 ROS 2 Gripper Control Node
+
+The in-repo `ros2_ws/` is a standalone colcon workspace providing the ament package `dex1_gripper_controller`: a single node that owns the serial port and drives both M4010 motors directly, using **compliant grasping** (low position stiffness plus an overdriven target position). The node has no DDS dependency at all; it links only `rclcpp`, `std_msgs`, `libserialport` and the prebuilt motor SDK in the repo's `lib/`.
+
+> ⚠️ The node takes exclusive ownership of the serial port. It must **not** run at the same time as `dex1_1_gripper_server` or any of the `test_*` programs, otherwise they will fight over `/dev/ttyUSB*`. Stop them first.
+>
+> ⚠️ The node moves real hardware. Make sure nothing and nobody is inside the gripper's travel range before running it.
+
+## Topics
+
+| Topic | Type | Description |
+| --- | --- | --- |
+| `/left_gripper_controller/commands`, `/right_gripper_controller/commands` | `std_msgs/msg/Float64` | `1.0` closes, `0.0` opens; intermediate values are interpolated linearly and clamped to `[0, 1]` |
+| `/left_gripper_controller/states`, `/right_gripper_controller/states` | `std_msgs/msg/Float64` | `1.0` closed, `0.0` open (normalized over the mechanical travel); with `publish_raw_state:=true` it reports raw joint radians instead |
+
+## Build
+
+```bash
+# Do NOT build with conda activated. ROS 2 Humble relies on Python 3.10, and
+# conda's Python 3.13 makes CMake leak conda's lib directory into RUNPATH,
+# which then hijacks libstdc++/libgcc.
+source /opt/ros/humble/setup.bash
+cd ros2_ws
+colcon build --symlink-install
+source install/setup.bash
+```
+
+## Run
+
+```bash
+# The gripper must be powered, and the current user needs read/write access to
+# /dev/ttyUSB* (run with sudo, or add the user to the dialout group).
+ros2 launch dex1_gripper_controller dex1_gripper_controller.launch.py
+
+# Verify the topic wiring without hardware (no serial access, no motion)
+ros2 run dex1_gripper_controller dex1_gripper_controller --ros-args -p dry_run:=true
+
+# Send / receive example
+ros2 topic pub --once /right_gripper_controller/commands std_msgs/msg/Float64 "{data: 1.0}"
+ros2 topic echo /right_gripper_controller/states
+```
+
+At startup the node logs the motors it detected (for example `[left] 检测到电机 id=1，串口 /dev/ttyUSB1`). A missing side is only warned about and gets disabled; if neither side is found the node exits.
+
+Until the first command arrives the node keeps sending BRAKE, so the gripper stays unpowered (no holding torque); if commands stop arriving for longer than `command_timeout_ms` it falls back to BRAKE as well. A clean Ctrl-C additionally sends BRAKE for 100 ms. Note that `kill -9` bypasses that path and only the motor's own communication-timeout protection remains, so prefer Ctrl-C when the gripper is holding something.
+
+## Parameters
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `open_position_rad` | `5.6206` | Fully open (322°), from `dex1_1_gripper_server -c` calibration |
+| `close_position_rad` | `0.0` | Mechanical fully-closed position |
+| `grasp_overdrive_rad` | `0.3` | How far the closing target goes past the closed position, i.e. how deep it reaches "into the object" |
+| `kp` | `0.5` | Position stiffness (equivalent output-side N·m/rad) |
+| `kd` | `0.05` | Damping (equivalent output-side N·m·s/rad) |
+| `command_timeout_ms` | `500` | Release (BRAKE, zero torque) if no command arrives within this time |
+| `control_rate_hz` | `1000.0` | Serial control loop rate |
+| `state_publish_rate_hz` | `50.0` | State publish rate |
+| `publish_raw_state` | `false` | `true` publishes raw joint radians instead of the normalized value |
+| `dry_run` | `false` | `true` skips the serial port entirely and only exercises the topics |
+| `left_enabled` / `right_enabled` | `true` | Enable or disable a side |
+| `left_port` / `right_port` | `""` | Empty means auto-scan `/dev/ttyUSB*`, `/dev/ttyCH343USB*`, `/dev/ttyACM*` |
+
+Parameters can be edited in `ros2_ws/src/dex1_gripper_controller/config/dex1_gripper_controller.yaml` or overridden with `--ros-args -p name:=value`.
+
+> ℹ️ The node logs the result and duration of every port probe (a probe on a port without a motor takes about 20 ms). A port that has a gripper answers immediately; when debugging wiring you can read those lines to see which `/dev/ttyUSB*` a given motor ID is on.
+
+## How compliant grasping works, and how to tune it
+
+When closing, the target sent to the motor is `close_position_rad - grasp_overdrive_rad` (default `-0.3 rad`). That position is physically "inside the object", so the gripper can never reach it. Because the node applies the same gear-ratio contract as `main.cpp` (downlink `kp/gear²`, `q*gear`), the `kp` parameter is exactly the **equivalent output-side stiffness**, and the steady-state force once the object blocks the fingers is approximately:
+
+```
+grip torque τ ≈ kp × (remaining position error while blocked) ≈ kp × grasp_overdrive_rad
+fingertip force F ≈ τ / lever arm
+```
+
+With the defaults (`kp=0.5`, `overdrive=0.3`) that is about `0.15 N·m`; estimating the lever arm as ~8 mm/rad from the URDF travel (44.5 mm over 322°), the fingertip force is on the order of 10–20 N. **For the first power-up, set `grasp_overdrive_rad` to 0.1 and make sure the gripper is empty**, then increase it as needed.
+
+A low position stiffness also means slower free travel, and near the target the torque is small enough that friction may stop the fingers a few degrees short. That is an inherent trade-off of compliant grasping; raise `kp` if you need faster free-space motion.
+
+The state topic is normalized over the mechanical travel as `(open - q) / (open - close)`: `0.0` at `q = open` and `1.0` at `q = close`. The `0.0`/`1.0` commands therefore map exactly onto the state, while intermediate values (for example a command of `0.5`) differ by a few percent because of the overdrive amount — the state faithfully reports the actual position.
+
+
 # ❓ FAQ
 1. Error when `make -j6`:
     ```bash

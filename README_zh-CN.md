@@ -173,6 +173,88 @@ bash setup_autostart.sh
 按照脚本中的提示完成配置。
 
 
+# 5. 🤖 ROS 2 夹爪控制节点
+
+仓库内的 `ros2_ws/` 是一个独立的 colcon 工作区，提供 ament 包 `dex1_gripper_controller`：单节点、独占串口直驱左右两个 M4010 电机，控制律采用**柔顺抓取**（低位置刚度 + 目标位置过驱动）。该节点不依赖任何 DDS，只链接 `rclcpp`、`std_msgs`、`libserialport` 与仓库 `lib/` 下的预编译电机 SDK。
+
+> ⚠️ 该节点会独占串口，**不能**与 `dex1_1_gripper_server` 或任何 `test_*` 程序同时运行，否则会争抢 `/dev/ttyUSB*`。运行前请先停掉它们。
+>
+> ⚠️ 该节点会驱动真实夹爪动作，请在确认夹爪行程内没有障碍物和人员后再运行。
+
+## 话题接口
+
+| 话题 | 类型 | 说明 |
+| --- | --- | --- |
+| `/left_gripper_controller/commands`、`/right_gripper_controller/commands` | `std_msgs/msg/Float64` | `1.0` 闭合、`0.0` 张开；中间值按线性插值，超出 `[0, 1]` 会被截断 |
+| `/left_gripper_controller/states`、`/right_gripper_controller/states` | `std_msgs/msg/Float64` | `1.0` 闭合、`0.0` 张开（按机械行程归一化）；`publish_raw_state:=true` 时改为原始关节弧度 |
+
+## 构建
+
+```bash
+# 注意：构建时不要激活 conda。ROS 2 Humble 依赖 Python 3.10，
+# conda 的 Python 3.13 会让 CMake 把 conda 的库目录带进 RUNPATH，
+# 导致 libstdc++/libgcc 被 conda 版本劫持。
+source /opt/ros/humble/setup.bash
+cd ros2_ws
+colcon build --symlink-install
+source install/setup.bash
+```
+
+## 运行
+
+```bash
+# 夹爪需要上电，且当前用户要有 /dev/ttyUSB* 的读写权限（sudo 运行，或把用户加入 dialout 组）
+ros2 launch dex1_gripper_controller dex1_gripper_controller.launch.py
+
+# 无硬件时先验证话题链路（不访问串口、不驱动夹爪）
+ros2 run dex1_gripper_controller dex1_gripper_controller --ros-args -p dry_run:=true
+
+# 收发示例
+ros2 topic pub --once /right_gripper_controller/commands std_msgs/msg/Float64 "{data: 1.0}"
+ros2 topic echo /right_gripper_controller/states
+```
+
+启动后日志会打印检测到的电机（例如 `[left] 检测到电机 id=1，串口 /dev/ttyUSB1`）。某一侧没有检测到只会告警并禁用该侧；两侧都没有则直接退出。
+
+收到命令之前节点持续下发 BRAKE，夹爪处于无力矩状态；命令超过 `command_timeout_ms` 没更新也会自动回退到 BRAKE。Ctrl-C 正常退出时还会再补发 100 ms BRAKE。注意用 `kill -9` 强杀不会走这段逻辑，此时只能依赖电机自身的通讯超时保护，所以夹持物体时请用 Ctrl-C 正常退出。
+
+## 参数
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `open_position_rad` | `5.6206` | 完全张开（322°），来自 `dex1_1_gripper_server -c` 标定 |
+| `close_position_rad` | `0.0` | 机械完全闭合位 |
+| `grasp_overdrive_rad` | `0.3` | 闭合目标越过闭合位的量，即“伸进物体内部”的深度 |
+| `kp` | `0.5` | 位置刚度（等效输出侧 N·m/rad） |
+| `kd` | `0.05` | 阻尼（等效输出侧 N·m·s/rad） |
+| `command_timeout_ms` | `500` | 超过该时间没收到命令就松脱（BRAKE，力矩归零） |
+| `control_rate_hz` | `1000.0` | 串口控制频率 |
+| `state_publish_rate_hz` | `50.0` | 状态发布频率 |
+| `publish_raw_state` | `false` | 置 `true` 时状态话题发原始关节弧度 |
+| `dry_run` | `false` | 置 `true` 时不访问串口，仅验证话题链路 |
+| `left_enabled` / `right_enabled` | `true` | 是否启用该侧 |
+| `left_port` / `right_port` | `""` | 留空则自动扫描 `/dev/ttyUSB*`、`/dev/ttyCH343USB*`、`/dev/ttyACM*` |
+
+参数既可以在 `ros2_ws/src/dex1_gripper_controller/config/dex1_gripper_controller.yaml` 中修改，也可以用 `--ros-args -p 名称:=值` 覆盖。
+
+> ℹ️ 节点会为每个候选串口打印探测结果与耗时（无电机时每次探测耗时约 20 ms）。夹爪在线时该端口通常立即应答；排查接线时可以直接看这几行日志，确认某个 ID 的电机到底挂在哪个 `/dev/ttyUSB*` 上。
+
+## 柔顺抓取原理与调参
+
+闭合时下发的目标位置是 `close_position_rad - grasp_overdrive_rad`（默认 `-0.3 rad`），它在物体“内部”，夹爪被物体挡住后永远到不了该位置。因为节点的齿轮比换算与 `main.cpp` 一致（下发 `kp/gear²`、`q*gear`），`kp` 参数就等于**输出侧的等效刚度**，被挡住后形成的夹紧力约为：
+
+```
+夹紧扭矩 τ ≈ kp × (被挡住时剩余的位置误差) ≈ kp × grasp_overdrive_rad
+指尖夹紧力 F ≈ τ / 力臂
+```
+
+默认 `kp=0.5`、`overdrive=0.3` 对应约 `0.15 N·m`；按 URDF 44.5 mm 行程 / 322° 估算，指端力臂约 8 mm/rad，指尖夹紧力在 10~20 N 量级。**首次上电请先把 `grasp_overdrive_rad` 调到 0.1，并确保夹爪内没有物体**，再按需要逐步增大。
+
+位置刚度调小会让自由行程变慢，接近目标时扭矩也很小，遇到摩擦可能停在目标前几度，这是柔顺抓取的固有取舍；需要更快的空载开合可适当增大 `kp`。
+
+状态话题的归一化基于机械行程 `(open - q) / (open - close)`：`q = open` 时为 `0.0`，`q = close` 时为 `1.0`。所以 `0.0`/`1.0` 命令与状态精确对应，而中间值（例如命令 `0.5`）因过驱动量的存在会有百分之几的偏差，这是实际位置的如实反映。
+
+
 # ❓ 常见问题
 
 1. `make -j6` 出错：

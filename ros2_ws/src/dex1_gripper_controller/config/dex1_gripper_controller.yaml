@@ -1,0 +1,30 @@
+# Copyright (c) 2025, Unitree Robotics Co., Ltd. All rights reserved.
+dex1_gripper_controller:
+  ros__parameters:
+    # 仅验证话题链路时置 true，此时不访问串口。
+    dry_run: false
+
+    # 关节零位 = 完全闭合，行程上限 322 deg = 5.6206 rad（来自 `dex1_1_gripper_server -c`）。
+    open_position_rad: 3.0
+    close_position_rad: 0.0
+    # 闭合目标越过机械闭合位，伸进物体“内部”；被挡住后形成柔顺夹紧力。
+    # 首次上电请先用 0.1，并确保夹爪内没有物体。
+    grasp_overdrive_rad: 0.0
+
+    # 输出侧刚度 (N·m/rad) 与阻尼 (N·m·s/rad)。指尖夹紧力 ≈ kp * overdrive / 指端力臂。
+    kp: 0.5
+    kd: 0.05
+
+    # 超过该时间没有收到命令就松脱（BRAKE，力矩归零）。
+    command_timeout_ms: 500
+
+    control_rate_hz: 1000.0
+    state_publish_rate_hz: 50.0
+    # true 时状态话题发原始关节弧度，false 时发归一化值（0=张开，1=闭合）。
+    publish_raw_state: false
+
+    left_enabled: true
+    right_enabled: true
+    # 留空表示自动扫描 /dev/ttyUSB*、/dev/ttyCH343USB*、/dev/ttyACM*。
+    left_port: ""
+    right_port: ""
